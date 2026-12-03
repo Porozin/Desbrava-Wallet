@@ -11,8 +11,10 @@
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as AuthenticatedRouteRouteImport } from './routes/_authenticated/route'
 import { Route as AuthRouteImport } from './routes/auth'
+import { Route as DebugAtlasRouteImport } from './routes/debug-atlas'
 import { Route as TransparenciaRouteImport } from './routes/transparencia'
 import { Route as AuthenticatedIndexRouteImport } from './routes/_authenticated/index'
+import { Route as AuthenticatedCaixasRouteImport } from './routes/_authenticated/caixas'
 import { Route as AuthenticatedClubeRouteImport } from './routes/_authenticated/clube'
 import { Route as AuthenticatedDoceriaRouteImport } from './routes/_authenticated/doceria'
 import { Route as AuthenticatedMaisRouteImport } from './routes/_authenticated/mais'
@@ -27,6 +29,11 @@ const AuthRoute = AuthRouteImport.update({
   path: '/auth',
   getParentRoute: () => rootRouteImport,
 } as any)
+const DebugAtlasRoute = DebugAtlasRouteImport.update({
+  id: '/debug-atlas',
+  path: '/debug-atlas',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const TransparenciaRoute = TransparenciaRouteImport.update({
   id: '/transparencia',
   path: '/transparencia',
@@ -35,6 +42,11 @@ const TransparenciaRoute = TransparenciaRouteImport.update({
 const AuthenticatedIndexRoute = AuthenticatedIndexRouteImport.update({
   id: '/',
   path: '/',
+  getParentRoute: () => AuthenticatedRouteRoute,
+} as any)
+const AuthenticatedCaixasRoute = AuthenticatedCaixasRouteImport.update({
+  id: '/caixas',
+  path: '/caixas',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
 const AuthenticatedClubeRoute = AuthenticatedClubeRouteImport.update({
@@ -61,7 +73,9 @@ const AuthenticatedVendasRoute = AuthenticatedVendasRouteImport.update({
 export interface FileRoutesByFullPath {
   '/': typeof AuthenticatedIndexRoute
   '/auth': typeof AuthRoute
+  '/debug-atlas': typeof DebugAtlasRoute
   '/transparencia': typeof TransparenciaRoute
+  '/caixas': typeof AuthenticatedCaixasRoute
   '/clube': typeof AuthenticatedClubeRoute
   '/doceria': typeof AuthenticatedDoceriaRoute
   '/mais': typeof AuthenticatedMaisRoute
@@ -69,7 +83,9 @@ export interface FileRoutesByFullPath {
 }
 export interface FileRoutesByTo {
   '/auth': typeof AuthRoute
+  '/debug-atlas': typeof DebugAtlasRoute
   '/transparencia': typeof TransparenciaRoute
+  '/caixas': typeof AuthenticatedCaixasRoute
   '/clube': typeof AuthenticatedClubeRoute
   '/doceria': typeof AuthenticatedDoceriaRoute
   '/mais': typeof AuthenticatedMaisRoute
@@ -80,7 +96,9 @@ export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/_authenticated': typeof AuthenticatedRouteRouteWithChildren
   '/auth': typeof AuthRoute
+  '/debug-atlas': typeof DebugAtlasRoute
   '/transparencia': typeof TransparenciaRoute
+  '/_authenticated/caixas': typeof AuthenticatedCaixasRoute
   '/_authenticated/clube': typeof AuthenticatedClubeRoute
   '/_authenticated/doceria': typeof AuthenticatedDoceriaRoute
   '/_authenticated/mais': typeof AuthenticatedMaisRoute
@@ -89,14 +107,34 @@ export interface FileRoutesById {
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/' | '/auth' | '/transparencia' | '/clube' | '/doceria' | '/mais' | '/vendas'
+  fullPaths:
+    | '/'
+    | '/auth'
+    | '/debug-atlas'
+    | '/transparencia'
+    | '/caixas'
+    | '/clube'
+    | '/doceria'
+    | '/mais'
+    | '/vendas'
   fileRoutesByTo: FileRoutesByTo
-  to: '/auth' | '/transparencia' | '/clube' | '/doceria' | '/mais' | '/vendas' | '/'
+  to:
+    | '/auth'
+    | '/debug-atlas'
+    | '/transparencia'
+    | '/caixas'
+    | '/clube'
+    | '/doceria'
+    | '/mais'
+    | '/vendas'
+    | '/'
   id:
     | '__root__'
     | '/_authenticated'
     | '/auth'
+    | '/debug-atlas'
     | '/transparencia'
+    | '/_authenticated/caixas'
     | '/_authenticated/clube'
     | '/_authenticated/doceria'
     | '/_authenticated/mais'
@@ -107,6 +145,7 @@ export interface FileRouteTypes {
 export interface RootRouteChildren {
   AuthenticatedRouteRoute: typeof AuthenticatedRouteRouteWithChildren
   AuthRoute: typeof AuthRoute
+  DebugAtlasRoute: typeof DebugAtlasRoute
   TransparenciaRoute: typeof TransparenciaRoute
 }
 
@@ -126,6 +165,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/debug-atlas': {
+      id: '/debug-atlas'
+      path: '/debug-atlas'
+      fullPath: '/debug-atlas'
+      preLoaderRoute: typeof DebugAtlasRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/transparencia': {
       id: '/transparencia'
       path: '/transparencia'
@@ -138,6 +184,13 @@ declare module '@tanstack/react-router' {
       path: '/'
       fullPath: '/'
       preLoaderRoute: typeof AuthenticatedIndexRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/caixas': {
+      id: '/_authenticated/caixas'
+      path: '/caixas'
+      fullPath: '/caixas'
+      preLoaderRoute: typeof AuthenticatedCaixasRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
     '/_authenticated/clube': {
@@ -172,6 +225,7 @@ declare module '@tanstack/react-router' {
 }
 
 interface AuthenticatedRouteRouteChildren {
+  AuthenticatedCaixasRoute: typeof AuthenticatedCaixasRoute
   AuthenticatedClubeRoute: typeof AuthenticatedClubeRoute
   AuthenticatedDoceriaRoute: typeof AuthenticatedDoceriaRoute
   AuthenticatedMaisRoute: typeof AuthenticatedMaisRoute
@@ -180,6 +234,7 @@ interface AuthenticatedRouteRouteChildren {
 }
 
 const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
+  AuthenticatedCaixasRoute: AuthenticatedCaixasRoute,
   AuthenticatedClubeRoute: AuthenticatedClubeRoute,
   AuthenticatedDoceriaRoute: AuthenticatedDoceriaRoute,
   AuthenticatedMaisRoute: AuthenticatedMaisRoute,
@@ -193,6 +248,7 @@ const AuthenticatedRouteRouteWithChildren =
 const rootRouteChildren: RootRouteChildren = {
   AuthenticatedRouteRoute: AuthenticatedRouteRouteWithChildren,
   AuthRoute: AuthRoute,
+  DebugAtlasRoute: DebugAtlasRoute,
   TransparenciaRoute: TransparenciaRoute,
 }
 export const routeTree = rootRouteImport

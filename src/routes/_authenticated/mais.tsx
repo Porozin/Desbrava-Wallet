@@ -13,11 +13,12 @@ import {
   Plus,
   CheckCircle2,
   Clock,
-  Users2,
-  UserCheck,
+  Users2,  UserCheck,
   FileText,
   Globe,
   Share2,
+  Trash2,
+  Upload,
 } from "lucide-react";
 import { toast } from "sonner";
 import { AppShell } from "@/components/m3/AppShell";
@@ -30,17 +31,26 @@ import {
   useTransactions,
   useDividas,
   addDivida,
+  registrarPagamentoParcial,
+  agendarExclusaoDivida,
+  deleteDivida,
+  type Divida,
   updateDividaStatus,
   useIsAdminOrDiretor,
   useIsAdmin,
   useIsConselheiro,
   useAllUsers,
   updateUserRole,
+  usePendingTransactions,
+  useIsFinancialManager,
 } from "@/lib/data";
 import { supabase } from "@/integrations/supabase/client";
 import { generatePrintReport } from "@/lib/printReport";
 import { Drawer, DrawerContent, DrawerHeader, DrawerTitle } from "@/components/ui/drawer";
 import { ReportsCenterDrawer } from "@/components/m3/ReportsCenterDrawer";
+import { WipeDataDrawer } from "@/components/m3/WipeDataDrawer";
+import { PendingApprovalsDrawer } from "@/components/m3/PendingApprovalsDrawer";
+import { ImportarDrawer } from "@/components/m3/ImportarDrawer";
 
 export const Route = createFileRoute("/_authenticated/mais")({
   head: () => ({
@@ -62,14 +72,23 @@ function Mais() {
   const isAdminOrDiretor = useIsAdminOrDiretor();
   const isAdmin = useIsAdmin();
   const isConselheiro = useIsConselheiro();
+  const isManager = useIsFinancialManager();
+  const pendingTx = usePendingTransactions();
+  const pendingCount = isManager ? pendingTx.length : 0;
   const canManageAnyUser = isAdmin || isAdminOrDiretor || isConselheiro;
 
   const qc = useQueryClient();
   const navigate = useNavigate();
 
   const [dividaDrawerOpen, setDividaDrawerOpen] = useState(false);
+  const [pagamentoDrawer, setPagamentoDrawer] = useState<Divida | null>(null);
+  const [pagamentoValor, setPagamentoValor] = useState("");
+  const [pagamentoOpcaoDrawer, setPagamentoOpcaoDrawer] = useState<Divida | null>(null);
   const [usersDrawerOpen, setUsersDrawerOpen] = useState(false);
   const [reportsDrawerOpen, setReportsDrawerOpen] = useState(false);
+  const [wipeDrawerOpen, setWipeDrawerOpen]           = useState(false);
+  const [approvalsDrawerOpen, setApprovalsDrawerOpen] = useState(false);
+  const [importarOpen, setImportarOpen]               = useState(false);
   const [backupWebhook, setBackupWebhook] = useState(
     () => localStorage.getItem("gda_backup_webhook") || ""
   );
@@ -127,36 +146,27 @@ function Mais() {
     toast.success("Backup JSON exportado com sucesso!");
   }
 
-  // 3. Sincronização / Backup para Google Apps Script
+  const BACKUP_WEBHOOK = "https://script.google.com/macros/s/AKfycbwPNaGTuEDuvRfcfGUutYnJqFFiXE9ZVilVK30vSYC0kNtVDzbsxkYq85oPMhvEOO__/exec";
+
+  // 3. Backup automático para Google Drive (URL hardcoded)
   async function triggerGoogleDriveBackup() {
-    if (!backupWebhook) {
-      const url = prompt(
-        "Insira a URL do seu Web App do Google Apps Script (ex: https://script.google.com/macros/s/.../exec):",
-        backupWebhook
-      );
-      if (!url) return;
-      localStorage.setItem("gda_backup_webhook", url);
-      setBackupWebhook(url);
-    }
-
-    const currentUrl = backupWebhook || localStorage.getItem("gda_backup_webhook");
-    if (!currentUrl) return;
-
-    toast.info("Enviando backup para o seu Google Drive…");
+    toast.info("Enviando backup para o Google Drive…");
     try {
-      await fetch(currentUrl, {
+      await fetch(BACKUP_WEBHOOK, {
         method: "POST",
         mode: "no-cors",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           timestamp: new Date().toISOString(),
-          autor: me?.name || "Tesouraria",
+          autor: me?.name || "Tesouraria GDA",
           dados: all,
+          dividas,
         }),
       });
-      toast.success("Backup transmitido com sucesso ao Google Drive!");
+      localStorage.setItem("gda_last_backup", new Date().toISOString());
+      toast.success("Backup enviado ao Google Drive!");
     } catch {
-      toast.error("Falha ao comunicar com o script do Google Drive.");
+      toast.error("Falha ao comunicar com o Google Drive.");
     }
   }
 
@@ -243,6 +253,13 @@ function Mais() {
   }
 
   const items = [
+    ...(isManager && pendingCount > 0 ? [{
+      icon: Clock,
+      label: `Solicitações Pendentes (${pendingCount})`,
+      sub: "Aprovar ou rejeitar registros enviados por conselheiros",
+      onClick: () => setApprovalsDrawerOpen(true),
+      highlight: true,
+    }] : []),
     {
       icon: FileText,
       label: "Central de Histórico & Relatórios",
@@ -250,6 +267,12 @@ function Mais() {
       onClick: () => setReportsDrawerOpen(true),
       highlight: true,
     },
+    ...(isManager ? [{
+      icon: Upload,
+      label: "Importação Inteligente",
+      sub: "Cole anotações ou .txt — a IA classifica, você revisa e confirma",
+      onClick: () => setImportarOpen(true),
+    }] : []),
     {
       icon: Globe,
       label: "Portal da Transparência Pública",
@@ -303,6 +326,19 @@ function Mais() {
       danger: true,
     },
   ];
+
+  // Item exclusivo para Admin — limpeza total
+  const adminItems = isAdmin
+    ? [
+        {
+          icon: Trash2,
+          label: "Limpeza Total do Sistema",
+          sub: "Apagar dados ou dados + usuários — ação irreversível",
+          onClick: () => setWipeDrawerOpen(true),
+          danger: true,
+        },
+      ]
+    : [];
 
   const totalDividasPendentes = dividas
     .filter((d) => d.status === "pendente")
@@ -371,30 +407,61 @@ function Mais() {
           <div className="divide-y divide-outline-variant/20 rounded-3xl bg-surface-container-low border border-outline-variant/20 overflow-hidden">
             {dividas.map((div) => {
               const isPaid = div.status === "pago";
+              const pago = div.valor_pago ?? 0;
+              const progresso = div.valor > 0 ? Math.min(100, (pago / div.valor) * 100) : 0;
               return (
-                <div key={div.id} className="p-4 flex items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <p className={`text-sm font-bold truncate ${isPaid ? "line-through opacity-60" : "text-foreground"}`}>
-                      {div.nome}
-                    </p>
-                    <p className="text-xs text-muted-foreground mt-0.5">
-                      {div.data} {div.obs ? `• ${div.obs}` : ""}
-                    </p>
+                <div key={div.id} className="p-4 space-y-2">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <p className={`text-sm font-bold truncate ${isPaid ? "line-through opacity-60" : "text-foreground"}`}>
+                        {div.nome}
+                      </p>
+                      <p className="text-xs text-muted-foreground mt-0.5">
+                        {div.data} {div.obs ? `• ${div.obs}` : ""}
+                        {div.delete_after && (
+                          <span className="ml-1 text-amber-600 dark:text-amber-400">
+                            • Será excluída em {new Date(div.delete_after).toLocaleDateString("pt-BR")}
+                          </span>
+                        )}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <div className="text-right">
+                        <span className={`text-sm font-bold block ${isPaid ? "text-muted-foreground" : "text-expense"}`}>
+                          {brl(div.valor)}
+                        </span>
+                        {pago > 0 && !isPaid && (
+                          <span className="text-[10px] text-income">pago {brl(pago)}</span>
+                        )}
+                      </div>
+                      {!isPaid && (
+                        <button
+                          onClick={() => { setPagamentoDrawer(div); setPagamentoValor(""); }}
+                          title="Registrar pagamento"
+                          className="p-2 rounded-full bg-income/10 text-income hover:bg-income/20 transition-colors"
+                        >
+                          <CheckCircle2 className="size-4" />
+                        </button>
+                      )}
+                      {isPaid && (
+                        <button
+                          onClick={() => setPagamentoOpcaoDrawer(div)}
+                          title="Opções de exclusão"
+                          className="p-2 rounded-full bg-primary-container text-on-primary-container"
+                        >
+                          <CheckCircle2 className="size-4" />
+                        </button>
+                      )}
+                    </div>
                   </div>
-                  <div className="flex items-center gap-3 shrink-0">
-                    <span className={`text-sm font-bold ${isPaid ? "text-muted-foreground" : "text-expense"}`}>
-                      {brl(div.valor)}
-                    </span>
-                    <button
-                      onClick={() => handleToggleDivida(div.id, div.status)}
-                      title={isPaid ? "Reabrir pendência" : "Marcar como pago"}
-                      className={`p-2 rounded-full transition-colors ${
-                        isPaid ? "bg-primary-container text-on-primary-container" : "bg-surface-variant text-muted-foreground"
-                      }`}
-                    >
-                      {isPaid ? <CheckCircle2 className="size-4" /> : <Clock className="size-4" />}
-                    </button>
-                  </div>
+                  {!isPaid && div.valor > 0 && (
+                    <div className="h-1.5 w-full rounded-full bg-surface-container-high overflow-hidden">
+                      <div
+                        className="h-full bg-income rounded-full transition-all"
+                        style={{ width: `${progresso}%` }}
+                      />
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -437,6 +504,23 @@ function Mais() {
             </button>
           </li>
         ))}
+        {adminItems.map(({ icon: Icon, label, sub, onClick, danger }) => (
+          <li key={label}>
+            <button
+              onClick={onClick}
+              className="flex min-h-18 w-full items-center gap-4 px-5 py-4 text-left transition-colors active:bg-surface-variant/30 hover:bg-destructive/10"
+            >
+              <div className="p-2.5 rounded-2xl bg-destructive/10 text-destructive">
+                <Icon className="size-5" />
+              </div>
+              <div className="flex-1 min-w-0">
+                <p className="text-sm font-semibold truncate text-destructive">{label}</p>
+                <p className="text-xs text-muted-foreground mt-0.5 truncate">{sub}</p>
+              </div>
+              <ChevronRight className="size-5 text-muted-foreground shrink-0" />
+            </button>
+          </li>
+        ))}
       </ul>
 
       {/* Rodapé Informativo */}
@@ -452,9 +536,9 @@ function Mais() {
             <DrawerTitle className="text-lg font-black text-foreground">Hierarquia & Permissões</DrawerTitle>
             <p className="text-xs text-muted-foreground">
               {isAdmin
-                ? "Como Administrador, você pode atribuir qualquer cargo (Admin, Diretor, Conselheiro ou Desbravador)."
+                ? "Como Administrador, você pode atribuir qualquer cargo (Admin, Diretor, Tesoureiro, Conselheiro ou Desbravador)."
                 : isAdminOrDiretor
-                ? "Como Diretor, você pode atribuir os cargos de Diretor, Conselheiro ou Desbravador."
+                ? "Como Diretor, você pode atribuir os cargos de Diretor, Tesoureiro, Conselheiro ou Desbravador."
                 : "Como Conselheiro, você pode validar membros como Desbravadores."}
             </p>
           </DrawerHeader>
@@ -482,6 +566,7 @@ function Mais() {
                     >
                       {isAdmin && <option value="admin">Admin</option>}
                       {(isAdmin || isAdminOrDiretor) && <option value="diretor">Diretor</option>}
+                      {(isAdmin || isAdminOrDiretor) && <option value="tesoureiro">Tesoureiro</option>}
                       {(isAdmin || isAdminOrDiretor) && <option value="conselheiro">Conselheiro</option>}
                       <option value="desbravador">Desbravador</option>
                     </select>
@@ -518,6 +603,114 @@ function Mais() {
         open={reportsDrawerOpen}
         onOpenChange={setReportsDrawerOpen}
       />
+
+      {/* Drawer: Registrar pagamento parcial */}
+      <Drawer open={!!pagamentoDrawer} onOpenChange={(v) => !v && setPagamentoDrawer(null)}>
+        <DrawerContent className="rounded-t-3xl bg-surface-container-low max-w-lg mx-auto p-4 pb-8 space-y-4">
+          <DrawerHeader>
+            <DrawerTitle className="text-lg font-black text-foreground">Registrar Pagamento</DrawerTitle>
+            {pagamentoDrawer && (
+              <p className="text-xs text-muted-foreground">
+                {pagamentoDrawer.nome} — Faltam {brl(pagamentoDrawer.valor - (pagamentoDrawer.valor_pago ?? 0))}
+              </p>
+            )}
+          </DrawerHeader>
+          <input
+            value={pagamentoValor}
+            onChange={(e) => setPagamentoValor(e.target.value)}
+            inputMode="decimal"
+            placeholder="Valor pago agora (R$)"
+            className="h-14 w-full rounded-2xl border border-outline-variant/60 bg-surface px-4 text-sm outline-none focus:border-primary"
+          />
+          <button
+            onClick={async () => {
+              if (!pagamentoDrawer) return;
+              const v = parseFloat(pagamentoValor.replace(",", "."));
+              if (!v || v <= 0) { toast.error("Informe um valor válido."); return; }
+              const novoTotal = (pagamentoDrawer.valor_pago ?? 0) + v;
+              try {
+                const { quitado } = await registrarPagamentoParcial(pagamentoDrawer.id, v, novoTotal, pagamentoDrawer.valor);
+                toast.success(quitado ? "Dívida quitada!" : `Pagamento de ${brl(v)} registrado!`);
+                qc.invalidateQueries({ queryKey: ["dividas"] });
+                if (quitado) {
+                  setPagamentoDrawer(null);
+                  setPagamentoOpcaoDrawer({ ...pagamentoDrawer, valor_pago: novoTotal, status: "pago" });
+                } else {
+                  setPagamentoDrawer(null);
+                }
+              } catch { toast.error("Erro ao registrar pagamento."); }
+            }}
+            className="h-12 w-full rounded-2xl bg-primary text-primary-foreground font-bold text-sm"
+          >
+            Confirmar Pagamento
+          </button>
+        </DrawerContent>
+      </Drawer>
+
+      {/* Drawer: Opções após quitação */}
+      <Drawer open={!!pagamentoOpcaoDrawer} onOpenChange={(v) => !v && setPagamentoOpcaoDrawer(null)}>
+        <DrawerContent className="rounded-t-3xl bg-surface-container-low max-w-lg mx-auto p-4 pb-8 space-y-4">
+          <DrawerHeader>
+            <DrawerTitle className="text-lg font-black text-foreground">🎉 Dívida Quitada!</DrawerTitle>
+            <p className="text-xs text-muted-foreground">
+              O que deseja fazer com este registro?
+            </p>
+          </DrawerHeader>
+          <button
+            onClick={async () => {
+              if (!pagamentoOpcaoDrawer) return;
+              try {
+                await agendarExclusaoDivida(pagamentoOpcaoDrawer.id, 7);
+                toast.success("Será excluída automaticamente em 7 dias.");
+                qc.invalidateQueries({ queryKey: ["dividas"] });
+                setPagamentoOpcaoDrawer(null);
+              } catch { toast.error("Erro."); }
+            }}
+            className="h-12 w-full rounded-2xl bg-surface-container-high border border-outline-variant/40 text-foreground font-bold text-sm"
+          >
+            Excluir em 7 dias
+          </button>
+          <button
+            onClick={() => setPagamentoOpcaoDrawer(null)}
+            className="h-12 w-full rounded-2xl bg-surface-container-high border border-outline-variant/40 text-foreground font-semibold text-sm"
+          >
+            Manter no histórico
+          </button>
+          <button
+            onClick={async () => {
+              if (!pagamentoOpcaoDrawer) return;
+              try {
+                await deleteDivida(pagamentoOpcaoDrawer.id);
+                toast.success("Dívida removida.");
+                qc.invalidateQueries({ queryKey: ["dividas"] });
+                setPagamentoOpcaoDrawer(null);
+              } catch { toast.error("Erro ao excluir."); }
+            }}
+            className="h-12 w-full rounded-2xl border border-destructive/40 text-destructive font-bold text-sm hover:bg-destructive/10"
+          >
+            Excluir imediatamente
+          </button>
+        </DrawerContent>
+      </Drawer>
+
+      {/* Drawer: Aprovações de Solicitações */}
+      <PendingApprovalsDrawer
+        open={approvalsDrawerOpen}
+        onOpenChange={setApprovalsDrawerOpen}
+      />
+
+      {/* Drawer: Limpeza Total — exclusivo para Admin */}
+      {isAdmin && (
+        <WipeDataDrawer
+          open={wipeDrawerOpen}
+          onOpenChange={setWipeDrawerOpen}
+        />
+      )}
+
+      {/* Drawer: Importação Inteligente */}
+      {isManager && (
+        <ImportarDrawer open={importarOpen} onOpenChange={setImportarOpen} />
+      )}
     </AppShell>
   );
 }

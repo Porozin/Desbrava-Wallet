@@ -87,6 +87,10 @@ export function useBoxTransactions(boxId: CashBoxId) {
   });
 }
 
+export function usePendingTransactions() {
+  return useTransactions().filter((t) => t.status === "pendente");
+}
+
 // --- Reservas de Saldo ---
 const RES_KEY = ["reservations"] as const;
 
@@ -105,6 +109,8 @@ async function fetchReservations(): Promise<CashReservation[]> {
       description: r.description ?? undefined,
       amount_cents: Number(r.amount_cents),
       status: r.status as "ativa" | "liberada" | "consumida",
+      icon_name: r.icon_name ?? "PiggyBank",
+      color: r.color ?? "#6366f1",
       created_by: r.created_by,
       created_at: r.created_at,
     }));
@@ -233,7 +239,74 @@ export async function rejectExpenseRequest(transactionId: string, reason: string
   return data;
 }
 
+export async function deleteTransaction(transactionId: string) {
+  // Busca a transação antes de deletar para verificar impacto em metas
+  const { data: tx } = await supabase
+    .from("transactions")
+    .select("id, description, category, kind, amount_cents, amount, original_transaction_id")
+    .eq("id", transactionId)
+    .single();
+
+  const { error } = await supabase.rpc("sp_deletar_transacao_admin", {
+    p_transaction_id: transactionId,
+  });
+  if (error) throw new Error(error.message);
+
+  if (!tx) return;
+
+  // Caso 1: deletando um aporte direto (category="Meta", kind="despesa")
+  // → decrementar valor_atual da meta referenciada
+  if (tx.category === "Meta" && tx.kind === "despesa" && tx.description) {
+    const match = tx.description.match(/\[meta:([a-f0-9-]{36})\]/);
+    if (match) {
+      await _ajustarMeta(match[1], -(tx.amount_cents ? tx.amount_cents / 100 : tx.amount));
+    }
+  }
+
+  // Caso 2: deletando a compensação de estorno de um aporte (category="Estorno", kind="receita")
+  // → o original foi um aporte de meta; deletar a receita do estorno significa que o dinheiro
+  //   "voltou" mas sem a compensação → temos que decrementar de volta o valor_atual
+  if (tx.category === "Estorno" && tx.kind === "receita" && tx.original_transaction_id) {
+    const { data: orig } = await supabase
+      .from("transactions")
+      .select("description, category, amount_cents, amount")
+      .eq("id", tx.original_transaction_id)
+      .single();
+    if (orig && orig.category === "Meta" && orig.description) {
+      const match = orig.description.match(/\[meta:([a-f0-9-]{36})\]/);
+      if (match) {
+        // O estorno já tinha decrementado; deletar a receita compensatória não muda a meta
+        // (a receita só afetou o caixa, não a meta). Não fazer nada aqui.
+        // A meta já foi decrementada pelo reverseTransaction quando o estorno foi criado.
+      }
+    }
+  }
+}
+
+/** Ajusta valor_atual de uma meta pelo delta (positivo = incrementa, negativo = decrementa) */
+async function _ajustarMeta(metaId: string, delta: number) {
+  const { data: meta } = await supabase
+    .from("metas")
+    .select("valor_atual, valor_alvo")
+    .eq("id", metaId)
+    .single();
+  if (!meta) return;
+  const novoValor = Math.max(0, Number(meta.valor_atual) + delta);
+  const novoStatus = novoValor >= Number(meta.valor_alvo) ? "concluida" : "aprovada";
+  await supabase
+    .from("metas")
+    .update({ valor_atual: novoValor, status: novoStatus })
+    .eq("id", metaId);
+}
+
 export async function reverseTransaction(transactionId: string, reason: string) {
+  // Busca a transação antes de estornar para verificar se é aporte de meta
+  const { data: original } = await supabase
+    .from("transactions")
+    .select("id, description, category, amount_cents, amount")
+    .eq("id", transactionId)
+    .single();
+
   // Tenta a RPC oficial (disponível após migration 0004)
   const { data, error } = await supabase.rpc("sp_estornar_transacao", {
     p_transaction_id: transactionId,
@@ -242,15 +315,13 @@ export async function reverseTransaction(transactionId: string, reason: string) 
 
   // Fallback: se a RPC não existir ainda no banco, faz estorno via insert direto
   if (error && (error.message.includes("Could not find the function") || error.code === "PGRST202")) {
-    // Busca a transação original
-    const { data: original, error: fetchErr } = await supabase
+    const { data: orig2, error: fetchErr } = await supabase
       .from("transactions")
       .select("*")
       .eq("id", transactionId)
       .single();
-    if (fetchErr || !original) throw new Error("Transação original não encontrada.");
+    if (fetchErr || !orig2) throw new Error("Transação original não encontrada.");
 
-    // Verifica se já existe um estorno para esta transação
     const { data: existing } = await supabase
       .from("transactions")
       .select("id")
@@ -261,22 +332,33 @@ export async function reverseTransaction(transactionId: string, reason: string) 
       throw new Error("Esta transação já foi estornada anteriormente.");
     }
 
-    // Insere lançamento compensatório (tipo invertido)
-    const reverseKind = original.kind === "receita" ? "despesa" : "receita";
+    const reverseKind = orig2.kind === "receita" ? "despesa" : "receita";
     const { error: insertErr } = await supabase.from("transactions").insert({
-      module: original.module,
+      module: orig2.module,
       kind: reverseKind,
-      amount: original.amount,
-      category: original.category || "Estorno",
+      amount: orig2.amount,
+      category: orig2.category || "Estorno",
       description: `[ESTORNO] ${reason} (ref: ${transactionId.slice(0, 8)})`,
       date: new Date().toISOString().slice(0, 10),
-      seller: original.seller,
+      seller: orig2.seller,
     });
     if (insertErr) throw insertErr;
     return { status: "estornado_fallback" };
   }
 
   if (error) throw error;
+
+  // Se era um aporte de meta, decrementar valor_atual na meta correspondente
+  if (original && original.category === "Meta" && original.description) {
+    const match = original.description.match(/\[meta:([a-f0-9-]{36})\]/);
+    if (match) {
+      const amountReturned = original.amount_cents
+        ? original.amount_cents / 100
+        : original.amount;
+      await _ajustarMeta(match[1], -amountReturned);
+    }
+  }
+
   return data;
 }
 
@@ -285,6 +367,8 @@ export async function createReservation(params: {
   title: string;
   amountCents: number;
   description?: string;
+  iconName?: string;
+  color?: string;
 }) {
   const { data, error } = await supabase.rpc("sp_criar_reserva", {
     p_cash_box_id: params.cashBoxId,
@@ -293,6 +377,17 @@ export async function createReservation(params: {
     p_description: params.description ?? null,
   });
   if (error) throw error;
+
+  // Atualiza icon_name e color após criar (sp_criar_reserva não aceita esses params ainda)
+  if (data && (params.iconName || params.color)) {
+    await supabase
+      .from("transaction_reservations")
+      .update({
+        icon_name: params.iconName ?? "PiggyBank",
+        color: params.color ?? "#6366f1",
+      } as any)
+      .eq("id", data as string);
+  }
   return data;
 }
 
@@ -319,6 +414,9 @@ export interface Meta {
   unidade_nome?: string;
   descricao: string;
   valor_alvo: number;
+  valor_atual: number;
+  tipo: "lucro_automatico" | "destinacao_manual";
+  caixa_origem?: string | null;
   status: "pendente" | "aprovada" | "concluida";
   sugerido_por?: string;
 }
@@ -336,11 +434,24 @@ export function useMetas(modulo?: Meta["modulo"]) {
         unidade_nome: m.unidade_nome ?? undefined,
         descricao: m.descricao,
         valor_alvo: Number(m.valor_alvo),
+        valor_atual: Number(m.valor_atual ?? 0),
+        tipo: (m.tipo ?? "destinacao_manual") as Meta["tipo"],
+        caixa_origem: m.caixa_origem ?? null,
         status: m.status,
         sugerido_por: m.sugerido_por ?? undefined,
       })) as Meta[];
     },
   });
+
+  useEffect(() => {
+    const channel = supabase
+      .channel("metas-" + Math.random().toString(36).slice(2))
+      .on("postgres_changes", { event: "*", schema: "public", table: "metas" }, () => {
+        qc.invalidateQueries({ queryKey: ["metas"] });
+      })
+      .subscribe();
+    return () => { supabase.removeChannel(channel); };
+  }, [qc]);
 
   return modulo ? data.filter((m) => m.modulo === modulo) : data;
 }
@@ -351,6 +462,9 @@ export async function addMeta(m: Omit<Meta, "id">) {
     unidade_nome: m.unidade_nome ?? null,
     descricao: m.descricao,
     valor_alvo: m.valor_alvo,
+    valor_atual: m.valor_atual ?? 0,
+    tipo: m.tipo ?? "destinacao_manual",
+    caixa_origem: m.caixa_origem ?? null,
     status: m.status || "aprovada",
     sugerido_por: m.sugerido_por ?? null,
   });
@@ -360,6 +474,45 @@ export async function addMeta(m: Omit<Meta, "id">) {
 export async function deleteMeta(id: string) {
   const { error } = await supabase.from("metas").delete().eq("id", id);
   if (error) throw error;
+}
+
+export async function updateMeta(id: string, changes: Partial<Pick<Meta, "descricao" | "valor_alvo" | "status" | "tipo" | "caixa_origem">>) {
+  const { error } = await supabase.from("metas").update(changes).eq("id", id);
+  if (error) throw error;
+}
+
+export async function aportarMeta(params: {
+  metaId: string;
+  metaDescricao: string;
+  cashBoxId: string;
+  amountCents: number;
+  valorAtualCents: number;
+  valorAlvoCents: number;
+}) {
+  const mutationId = crypto.randomUUID();
+  // Inclui o meta_id na descrição para que um eventual estorno possa decrementar valor_atual
+  const description = `Aporte para meta: ${params.metaDescricao} [meta:${params.metaId}]`;
+  const { error: txError } = await supabase.rpc("sp_registrar_transacao_oficial", {
+    p_client_mutation_id: mutationId,
+    p_cash_box_id: params.cashBoxId,
+    p_kind: "despesa",
+    p_amount_cents: params.amountCents,
+    p_category: "Meta",
+    p_description: description,
+    p_payment_method: "dinheiro",
+    p_date: new Date().toISOString().slice(0, 10),
+    p_seller: null,
+  });
+  if (txError) throw txError;
+
+  // Atualiza valor_atual da meta
+  const novoValor = (params.valorAtualCents + params.amountCents) / 100;
+  const novoStatus = novoValor * 100 >= params.valorAlvoCents ? "concluida" : "aprovada";
+  const { error: metaError } = await supabase
+    .from("metas")
+    .update({ valor_atual: novoValor, status: novoStatus, caixa_origem: params.cashBoxId })
+    .eq("id", params.metaId);
+  if (metaError) throw metaError;
 }
 
 export async function updateMetaStatus(id: string, status: Meta["status"]) {
@@ -407,6 +560,21 @@ export async function addMaterial(m: Omit<MaterialItem, "id">) {
   if (error) throw error;
 }
 
+export async function updateMaterial(id: string, m: Partial<Omit<MaterialItem, "id">>) {
+  const payload: any = {};
+  if (m.nome !== undefined) payload.nome = m.nome;
+  if (m.quantidade !== undefined) payload.quantidade = m.quantidade;
+  if (m.custo_total !== undefined) payload.custo_total = m.custo_total;
+  if (m.unidade_medida !== undefined) payload.unidade_medida = m.unidade_medida;
+  const { error } = await supabase.from("materiais").update(payload).eq("id", id);
+  if (error) throw error;
+}
+
+export async function deleteMaterial(id: string) {
+  const { error } = await supabase.from("materiais").delete().eq("id", id);
+  if (error) throw error;
+}
+
 // --- 4. Produtos e Ficha Técnica de Ingredientes/Insumos ---
 export interface IngredienteInsumo {
   material_id: string;
@@ -425,6 +593,8 @@ export interface Produto {
   comissao: number;
   modulo?: "doceria" | "vendas" | "clube";
   ingredientes?: IngredienteInsumo[];
+  icon?: string | null;
+  color?: string | null;
 }
 
 export function useProdutos(modulo?: "doceria" | "vendas" | "clube") {
@@ -458,6 +628,8 @@ export function useProdutos(modulo?: "doceria" | "vendas" | "clube") {
           comissao: Number(p.comissao),
           modulo: itemModulo,
           ingredientes,
+          icon: p.icon ?? null,
+          color: p.color ?? null,
         } as Produto;
       });
     },
@@ -509,6 +681,26 @@ export async function addProduto(p: Omit<Produto, "id">) {
   }
 }
 
+export async function updateProduto(id: string, p: Partial<Omit<Produto, "id">>) {
+  const payload: any = {};
+  if (p.nome !== undefined) payload.nome = p.nome;
+  if (p.preco_venda !== undefined) payload.preco_venda = p.preco_venda;
+  if (p.custo !== undefined) payload.custo = p.custo;
+  if (p.comissao !== undefined) payload.comissao = p.comissao;
+  if (p.modulo !== undefined) payload.modulo = p.modulo;
+  if (p.ingredientes !== undefined) payload.ingredientes = p.ingredientes;
+  if (p.icon !== undefined) payload.icon = p.icon;
+  if (p.color !== undefined) payload.color = p.color;
+
+  const { error } = await supabase.from("produtos").update(payload).eq("id", id);
+  if (error) throw error;
+}
+
+export async function deleteProduto(id: string) {
+  const { error } = await supabase.from("produtos").delete().eq("id", id);
+  if (error) throw error;
+}
+
 export interface Avaria {
   id: string;
   produto_nome: string;
@@ -552,9 +744,11 @@ export interface Divida {
   id: string;
   nome: string;
   valor: number;
+  valor_pago: number;
   data: string;
   status: "pendente" | "pago";
   obs?: string;
+  delete_after?: string | null;
 }
 
 export function useDividas() {
@@ -568,9 +762,11 @@ export function useDividas() {
         id: d.id,
         nome: d.nome,
         valor: Number(d.valor),
+        valor_pago: Number(d.valor_pago ?? 0),
         data: d.data,
         status: d.status,
         obs: d.obs ?? undefined,
+        delete_after: d.delete_after ?? null,
       })) as Divida[];
     },
   });
@@ -589,6 +785,26 @@ export async function addDivida(d: Omit<Divida, "id">) {
 
 export async function updateDividaStatus(id: string, status: "pendente" | "pago") {
   const { error } = await supabase.from("dividas").update({ status }).eq("id", id);
+  if (error) throw error;
+}
+
+export async function registrarPagamentoParcial(id: string, valorPagamento: number, novoValorPago: number, valorTotal: number) {
+  const quitado = novoValorPago >= valorTotal;
+  const updates: Record<string, unknown> = { valor_pago: novoValorPago };
+  if (quitado) updates.status = "pago";
+  const { error } = await supabase.from("dividas").update(updates).eq("id", id);
+  if (error) throw error;
+  return { quitado };
+}
+
+export async function agendarExclusaoDivida(id: string, dias: number | null) {
+  const delete_after = dias === null ? null : new Date(Date.now() + dias * 86400000).toISOString();
+  const { error } = await supabase.from("dividas").update({ delete_after }).eq("id", id);
+  if (error) throw error;
+}
+
+export async function deleteDivida(id: string) {
+  const { error } = await supabase.from("dividas").delete().eq("id", id);
   if (error) throw error;
 }
 
@@ -697,22 +913,13 @@ const WIPE_TABLES = [
 ] as const;
 
 export async function wipeAllData() {
-  // Verificação server-side: o próprio RLS impede se não for admin,
-  // mas validamos no client também
-  const { data: auth } = await supabase.auth.getUser();
-  if (!auth.user) throw new Error("Usuário não autenticado.");
+  const { data, error } = await supabase.rpc('sp_wipe_all_data', { p_include_users: false });
+  if (error) throw new Error(error.message);
+  return data;
+}
 
-  const { data: roles } = await supabase
-    .from("user_roles")
-    .select("role")
-    .eq("user_id", auth.user.id);
-  const isAdmin = (roles ?? []).some((r) => r.role === "admin");
-  if (!isAdmin) throw new Error("Apenas administradores podem executar esta ação.");
-
-  const errors: string[] = [];
-  for (const table of WIPE_TABLES) {
-    const { error } = await supabase.from(table).delete().neq("id", "00000000-0000-0000-0000-000000000000");
-    if (error) errors.push(`${table}: ${error.message}`);
-  }
-  if (errors.length) throw new Error(`Erros ao limpar: ${errors.join("; ")}`);
+export async function wipeAllDataWithUsers() {
+  const { data, error } = await supabase.rpc('sp_wipe_all_data', { p_include_users: true });
+  if (error) throw new Error(error.message);
+  return data;
 }
